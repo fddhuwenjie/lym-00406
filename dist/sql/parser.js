@@ -59,9 +59,15 @@ class Parser {
                 case "ROLLBACK":
                     this.advance();
                     return { type: "rollback" };
+                case "EXPLAIN": return this.parseExplain();
             }
         }
         throw new Error(`Unexpected token '${tok.value}'`);
+    }
+    parseExplain() {
+        this.expect(lexer_1.TokenType.KEYWORD, "EXPLAIN");
+        const statement = this.parseStatement();
+        return { type: "explain", statement };
     }
     parseCreate() {
         this.expect(lexer_1.TokenType.KEYWORD, "CREATE");
@@ -134,22 +140,32 @@ class Parser {
             this.advance();
             this.expect(lexer_1.TokenType.KEYWORD, "KEY");
             this.expect(lexer_1.TokenType.LPAREN);
-            const pkCol = this.expect(lexer_1.TokenType.IDENTIFIER).value;
+            const pkCols = [this.expect(lexer_1.TokenType.IDENTIFIER).value];
+            while (this.match(lexer_1.TokenType.COMMA)) {
+                pkCols.push(this.expect(lexer_1.TokenType.IDENTIFIER).value);
+            }
             this.expect(lexer_1.TokenType.RPAREN);
-            const col = columns.find(c => c.name === pkCol);
-            if (col) {
-                col.primaryKey = true;
-                col.notNull = true;
+            for (const pkCol of pkCols) {
+                const col = columns.find(c => c.name === pkCol);
+                if (col) {
+                    col.primaryKey = true;
+                    col.notNull = true;
+                }
             }
         }
         else if (this.peek(lexer_1.TokenType.KEYWORD, "UNIQUE")) {
             this.advance();
             this.expect(lexer_1.TokenType.LPAREN);
-            const uCol = this.expect(lexer_1.TokenType.IDENTIFIER).value;
+            const uCols = [this.expect(lexer_1.TokenType.IDENTIFIER).value];
+            while (this.match(lexer_1.TokenType.COMMA)) {
+                uCols.push(this.expect(lexer_1.TokenType.IDENTIFIER).value);
+            }
             this.expect(lexer_1.TokenType.RPAREN);
-            const col = columns.find(c => c.name === uCol);
-            if (col)
-                col.unique = true;
+            for (const uCol of uCols) {
+                const col = columns.find(c => c.name === uCol);
+                if (col)
+                    col.unique = true;
+            }
         }
     }
     parseDataType() {
@@ -272,13 +288,29 @@ class Parser {
         let from;
         let joins;
         if (this.match(lexer_1.TokenType.KEYWORD, "FROM")) {
-            from = { table: this.expect(lexer_1.TokenType.IDENTIFIER).value };
-            if (this.peek(lexer_1.TokenType.KEYWORD, "AS")) {
+            if (this.peek(lexer_1.TokenType.LPAREN)) {
                 this.advance();
-                from.alias = this.expect(lexer_1.TokenType.IDENTIFIER).value;
+                const subquery = this.parseSelect();
+                this.expect(lexer_1.TokenType.RPAREN);
+                let alias;
+                if (this.peek(lexer_1.TokenType.KEYWORD, "AS")) {
+                    this.advance();
+                    alias = this.expect(lexer_1.TokenType.IDENTIFIER).value;
+                }
+                else {
+                    alias = this.expect(lexer_1.TokenType.IDENTIFIER).value;
+                }
+                from = { derivedTable: subquery, alias };
             }
-            else if (this.current().type === lexer_1.TokenType.IDENTIFIER) {
-                from.alias = this.advance().value;
+            else {
+                from = { table: this.expect(lexer_1.TokenType.IDENTIFIER).value };
+                if (this.peek(lexer_1.TokenType.KEYWORD, "AS")) {
+                    this.advance();
+                    from.alias = this.expect(lexer_1.TokenType.IDENTIFIER).value;
+                }
+                else if (this.current().type === lexer_1.TokenType.IDENTIFIER) {
+                    from.alias = this.advance().value;
+                }
             }
             joins = this.parseJoins();
         }
@@ -369,7 +401,16 @@ class Parser {
             else {
                 break;
             }
-            const table = this.expect(lexer_1.TokenType.IDENTIFIER).value;
+            let table;
+            let derivedTable;
+            if (this.peek(lexer_1.TokenType.LPAREN)) {
+                this.advance();
+                derivedTable = this.parseSelect();
+                this.expect(lexer_1.TokenType.RPAREN);
+            }
+            else {
+                table = this.expect(lexer_1.TokenType.IDENTIFIER).value;
+            }
             let alias;
             if (this.peek(lexer_1.TokenType.KEYWORD, "AS")) {
                 this.advance();
@@ -382,7 +423,7 @@ class Parser {
             if (this.match(lexer_1.TokenType.KEYWORD, "ON")) {
                 on = this.parseExpression();
             }
-            joins.push({ type: joinType, table, alias, on });
+            joins.push({ type: joinType, table, derivedTable, alias, on });
         }
         return joins.length > 0 ? joins : undefined;
     }
@@ -475,12 +516,19 @@ class Parser {
         if (this.peek(lexer_1.TokenType.KEYWORD, "IN")) {
             this.advance();
             this.expect(lexer_1.TokenType.LPAREN);
-            const values = [this.parseExpression()];
-            while (this.match(lexer_1.TokenType.COMMA)) {
-                values.push(this.parseExpression());
+            if (this.peek(lexer_1.TokenType.KEYWORD, "SELECT")) {
+                const subquery = this.parseSelect();
+                this.expect(lexer_1.TokenType.RPAREN);
+                return { type: "in", expr: left, subquery, not: notFlag };
             }
-            this.expect(lexer_1.TokenType.RPAREN);
-            return { type: "in", expr: left, values, not: notFlag };
+            else {
+                const values = [this.parseExpression()];
+                while (this.match(lexer_1.TokenType.COMMA)) {
+                    values.push(this.parseExpression());
+                }
+                this.expect(lexer_1.TokenType.RPAREN);
+                return { type: "in", expr: left, values, not: notFlag };
+            }
         }
         if (this.peek(lexer_1.TokenType.KEYWORD, "LIKE")) {
             this.advance();
@@ -563,6 +611,11 @@ class Parser {
         }
         if (this.current().type === lexer_1.TokenType.LPAREN) {
             this.advance();
+            if (this.peek(lexer_1.TokenType.KEYWORD, "SELECT")) {
+                const subquery = this.parseSelect();
+                this.expect(lexer_1.TokenType.RPAREN);
+                return { type: "subquery", subquery };
+            }
             const expr = this.parseExpression();
             this.expect(lexer_1.TokenType.RPAREN);
             return expr;

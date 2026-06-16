@@ -74,8 +74,15 @@ class Database {
             case "begin": return this.executeBegin();
             case "commit": return this.executeCommit();
             case "rollback": return this.executeRollback();
+            case "explain": return this.executeExplain(stmt);
             default: return "Unknown statement";
         }
+    }
+    executeExplain(stmt) {
+        if (stmt.statement.type !== "select") {
+            throw new Error("EXPLAIN is only supported for SELECT statements");
+        }
+        return this.executor.executeExplain(stmt.statement);
     }
     executeCreateTable(stmt) {
         if (this.catalog.getTable(stmt.table)) {
@@ -156,6 +163,7 @@ class Database {
                 const tree = new bplus_tree_1.BPlusTree(index.rootPage, this.bufferPool, index.unique);
                 tree.insert(key, rid);
             }
+            this.catalog.updateStatsOnInsert(stmt.table, { values });
             const txn = this.getCurrentTxn();
             if (txn) {
                 txn.inserts.push({ tableName: stmt.table, rid });

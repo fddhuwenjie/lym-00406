@@ -1,15 +1,18 @@
 import { BPlusTree, KeyType } from "../index/bplus_tree";
 import { Catalog } from "../catalog/catalog";
-import { TableSchema, IndexInfo, Row, RID } from "../catalog/types";
+import { TableSchema, IndexInfo, Row, RID, QueryPlanNode } from "../catalog/types";
 import { HeapTable } from "../catalog/heap_table";
 import { BufferPool } from "../storage/buffer_pool";
-import { SelectStmt, Expression, SelectColumn, JoinClause, OrderByItem } from "../sql/ast";
+import { SelectStmt, Expression, SelectColumn, JoinClause, OrderByItem, SubqueryExpr, InExpr, DerivedTable } from "../sql/ast";
 import { evaluate, createRowContext, evaluateAggregate, RowContext } from "./evaluator";
+import { QueryOptimizer } from "./optimizer";
 
 export interface QueryResult {
   columns: string[];
   rows: any[][];
   scanType: string;
+  plan?: QueryPlanNode;
+  explainOutput?: string;
 }
 
 interface ScanRow {
@@ -33,64 +36,87 @@ interface SchemaAlias {
 export class Executor {
   private catalog: Catalog;
   private bufferPool: BufferPool;
+  private optimizer: QueryOptimizer;
 
   constructor(catalog: Catalog, bufferPool: BufferPool) {
     this.catalog = catalog;
     this.bufferPool = bufferPool;
+    this.optimizer = new QueryOptimizer(catalog);
   }
 
-  executeSelect(stmt: SelectStmt): QueryResult {
-    if (!stmt.from) {
-      return this.executeSelectWithoutFrom(stmt);
+  executeSelect(stmt: SelectStmt, outerCtx?: RowContext): QueryResult {
+    const { plan, optimizedJoins } = this.optimizer.optimize(stmt);
+    
+    if (optimizedJoins) {
+      stmt.joins = optimizedJoins;
     }
 
-    const tableSchema = this.catalog.getTable(stmt.from.table);
-    if (!tableSchema) throw new Error(`Table '${stmt.from.table}' not found`);
-    const heapTable = this.catalog.getHeapTable(stmt.from.table);
-    if (!heapTable) throw new Error(`Heap table '${stmt.from.table}' not found`);
+    if (!stmt.from) {
+      const result = this.executeSelectWithoutFrom(stmt);
+      result.plan = plan;
+      return result;
+    }
 
-    const tableAlias = stmt.from.alias || stmt.from.table;
-    const indexes = this.catalog.getIndexesForTable(stmt.from.table);
-
+    let tableSchema: TableSchema;
+    let tableAlias: string;
     let scanRows: ScanRow[];
     let scanType = "seq_scan";
 
-    if (stmt.where && indexes.length > 0) {
-      const indexScan = this.tryIndexScan(stmt.where, tableSchema, indexes, heapTable, tableAlias);
-      if (indexScan) {
-        scanRows = indexScan.rows;
-        scanType = indexScan.scanType;
+    if ("derivedTable" in stmt.from) {
+      const derivedResult = this.executeSelect(stmt.from.derivedTable, outerCtx);
+      tableAlias = stmt.from.alias;
+      tableSchema = this.createDerivedSchema(tableAlias, derivedResult.columns, derivedResult.rows);
+      scanRows = this.rowsToScanRows(derivedResult.rows, tableSchema, tableAlias);
+      scanType = "derived_table";
+    } else {
+      const schema = this.catalog.getTable(stmt.from.table);
+      if (!schema) throw new Error(`Table '${stmt.from.table}' not found`);
+      tableSchema = schema;
+      const heapTable = this.catalog.getHeapTable(stmt.from.table);
+      if (!heapTable) throw new Error(`Heap table '${stmt.from.table}' not found`);
+
+      tableAlias = stmt.from.alias || stmt.from.table;
+      const indexes = this.catalog.getIndexesForTable(stmt.from.table);
+
+      if (stmt.where && indexes.length > 0) {
+        const indexScan = this.tryIndexScan(stmt.where, tableSchema, indexes, heapTable, tableAlias);
+        if (indexScan) {
+          scanRows = indexScan.rows;
+          scanType = indexScan.scanType;
+        } else {
+          scanRows = heapTable.scan().map(r => ({ row: r.row, rid: r.rid, sourceTable: tableAlias }));
+        }
       } else {
         scanRows = heapTable.scan().map(r => ({ row: r.row, rid: r.rid, sourceTable: tableAlias }));
       }
-    } else {
-      scanRows = heapTable.scan().map(r => ({ row: r.row, rid: r.rid, sourceTable: tableAlias }));
     }
 
     if (stmt.joins && stmt.joins.length > 0) {
-      scanRows = this.executeJoins(scanRows, tableSchema, tableAlias, stmt.joins);
+      scanRows = this.executeJoins(scanRows, tableSchema, tableAlias, stmt.joins, outerCtx);
     }
 
     if (stmt.where) {
       scanRows = scanRows.filter(({ row }) => {
-        const ctx = this.buildFullContext(stmt, row, tableSchema, tableAlias);
-        return evaluate(stmt.where!, ctx);
+        const ctx = this.buildFullContext(stmt, row, tableSchema, tableAlias, outerCtx);
+        return this.evaluateExpression(stmt.where!, ctx);
       });
     }
 
     const hasAggregate = this.hasAggregates(stmt.columns) || !!stmt.groupBy;
     if (hasAggregate) {
-      return this.executeAggregate(stmt, scanRows, tableSchema, tableAlias, scanType);
+      const result = this.executeAggregate(stmt, scanRows, tableSchema, tableAlias, scanType, outerCtx);
+      result.plan = plan;
+      return result;
     }
 
     const outputColumns = this.resolveSelectColumns(stmt.columns, tableSchema, tableAlias, stmt);
     const rows = scanRows.map(({ row }) => {
-      const ctx = this.buildFullContext(stmt, row, tableSchema, tableAlias);
+      const ctx = this.buildFullContext(stmt, row, tableSchema, tableAlias, outerCtx);
       return outputColumns.map(col => {
         if (col.expr.type === "star") {
           return row.values;
         }
-        return evaluate(col.expr, ctx);
+        return this.evaluateExpression(col.expr, ctx);
       });
     });
 
@@ -116,7 +142,133 @@ export class Executor {
       result = result.slice(offset, offset + stmt.limit);
     }
 
-    return { columns: columnNames, rows: result, scanType };
+    return { columns: columnNames, rows: result, scanType, plan };
+  }
+
+  private evaluateExpression(expr: Expression, ctx: RowContext): any {
+    if (expr.type === "subquery") {
+      return this.executeScalarSubquery(expr as SubqueryExpr, ctx);
+    }
+    if (expr.type === "in") {
+      return this.executeInSubquery(expr as InExpr, ctx);
+    }
+    if (expr.type === "binary") {
+      const bin = expr as { type: "binary"; op: string; left: Expression; right: Expression };
+      const leftVal = this.evaluateExpression(bin.left, ctx);
+      const rightVal = this.evaluateExpression(bin.right, ctx);
+      return this.evaluateBinary(bin.op, leftVal, rightVal);
+    }
+    if (expr.type === "unary") {
+      const un = expr as { type: "unary"; op: string; operand: Expression };
+      const val = this.evaluateExpression(un.operand, ctx);
+      if (un.op === "NOT") return !val;
+      if (un.op === "-") return -val;
+      return val;
+    }
+    if (expr.type === "between") {
+      const bt = expr as { type: "between"; expr: Expression; low: Expression; high: Expression; not?: boolean };
+      const v = this.evaluateExpression(bt.expr, ctx);
+      const lo = this.evaluateExpression(bt.low, ctx);
+      const hi = this.evaluateExpression(bt.high, ctx);
+      const result = v >= lo && v <= hi;
+      return bt.not ? !result : result;
+    }
+    if (expr.type === "like") {
+      const lk = expr as { type: "like"; expr: Expression; pattern: Expression; not?: boolean };
+      const v = String(this.evaluateExpression(lk.expr, ctx));
+      const pattern = String(this.evaluateExpression(lk.pattern, ctx));
+      const regex = "^" + pattern.replace(/%/g, ".*").replace(/_/g, ".") + "$";
+      const result = new RegExp(regex).test(v);
+      return lk.not ? !result : result;
+    }
+    if (expr.type === "is_null") {
+      const isn = expr as { type: "is_null"; expr: Expression; not?: boolean };
+      const v = this.evaluateExpression(isn.expr, ctx);
+      const result = v === null || v === undefined;
+      return isn.not ? !result : result;
+    }
+    return evaluate(expr, ctx);
+  }
+
+  private evaluateBinary(op: string, left: any, right: any): any {
+    if (op === "AND") {
+      if (!left) return false;
+      return !!right;
+    }
+    if (op === "OR") {
+      if (left) return true;
+      return !!right;
+    }
+    switch (op) {
+      case "=": return left === right;
+      case "!=": return left !== right;
+      case "<": return left < right;
+      case ">": return left > right;
+      case "<=": return left <= right;
+      case ">=": return left >= right;
+      case "+": return (left ?? 0) + (right ?? 0);
+      case "-": return (left ?? 0) - (right ?? 0);
+      case "*": return (left ?? 0) * (right ?? 0);
+      case "/": return right !== 0 ? (left ?? 0) / right : null;
+      default: return null;
+    }
+  }
+
+  private executeScalarSubquery(subqueryExpr: SubqueryExpr, outerCtx: RowContext): any {
+    const result = this.executeSelect(subqueryExpr.subquery, outerCtx);
+    if (result.rows.length === 0) return null;
+    if (result.rows.length > 1) {
+      throw new Error("Scalar subquery returns more than one row");
+    }
+    if (result.rows[0].length > 1) {
+      throw new Error("Scalar subquery returns more than one column");
+    }
+    return result.rows[0][0];
+  }
+
+  private executeInSubquery(inExpr: InExpr, outerCtx: RowContext): any {
+    const exprValue = this.evaluateExpression(inExpr.expr, outerCtx);
+    
+    if (inExpr.subquery) {
+      const result = this.executeSelect(inExpr.subquery, outerCtx);
+      const values = result.rows.map(r => r[0]);
+      const found = values.includes(exprValue);
+      return inExpr.not ? !found : found;
+    }
+    
+    if (inExpr.values) {
+      const values = inExpr.values.map(v => this.evaluateExpression(v, outerCtx));
+      const found = values.includes(exprValue);
+      return inExpr.not ? !found : found;
+    }
+    
+    return false;
+  }
+
+  private createDerivedSchema(alias: string, columns: string[], rows: any[][]): TableSchema {
+    const colDefs = columns.map(name => ({
+      name,
+      dataType: "TEXT" as const,
+      primaryKey: false,
+      notNull: false,
+      unique: false,
+      varcharLen: 0
+    }));
+    return {
+      name: alias,
+      columns: colDefs,
+      primaryKeyColumn: undefined,
+      firstPage: 0,
+      pageCount: 0
+    };
+  }
+
+  private rowsToScanRows(rows: any[][], schema: TableSchema, alias: string): ScanRow[] {
+    return rows.map((values, idx) => ({
+      row: { values },
+      rid: { pageId: 0, slotId: idx },
+      sourceTable: alias
+    }));
   }
 
   private executeSelectWithoutFrom(stmt: SelectStmt): QueryResult {
@@ -212,24 +364,40 @@ export class Executor {
     return undefined;
   }
 
-  private executeJoins(leftRows: ScanRow[], leftSchema: TableSchema, leftAlias: string, joins: JoinClause[]): ScanRow[] {
+  private executeJoins(leftRows: ScanRow[], leftSchema: TableSchema, leftAlias: string, joins: JoinClause[], outerCtx?: RowContext): ScanRow[] {
     let currentRows = leftRows;
     let currentSchemas: SchemaAlias[] = [{ alias: leftAlias, schema: leftSchema }];
 
     for (const join of joins) {
-      const rightSchema = this.catalog.getTable(join.table);
-      if (!rightSchema) throw new Error(`Table '${join.table}' not found`);
-      const rightHeap = this.catalog.getHeapTable(join.table);
-      if (!rightHeap) throw new Error(`Heap table '${join.table}' not found`);
-      const rightAlias = join.alias || join.table;
-      const rightRows = rightHeap.scan();
+      let rightSchema: TableSchema;
+      let rightAlias: string;
+      let rightRows: { rid: RID; row: Row }[];
+
+      if (join.derivedTable) {
+        const derivedResult = this.executeSelect(join.derivedTable, outerCtx);
+        rightAlias = join.alias || "derived";
+        rightSchema = this.createDerivedSchema(rightAlias, derivedResult.columns, derivedResult.rows);
+        rightRows = derivedResult.rows.map((values, idx) => ({
+          rid: { pageId: 0, slotId: idx },
+          row: { values }
+        }));
+      } else {
+        const rschema = this.catalog.getTable(join.table!);
+        if (!rschema) throw new Error(`Table '${join.table}' not found`);
+        rightSchema = rschema;
+        const rightHeap = this.catalog.getHeapTable(join.table!);
+        if (!rightHeap) throw new Error(`Heap table '${join.table}' not found`);
+        rightAlias = join.alias || join.table!;
+        rightRows = rightHeap.scan();
+      }
+
       const joinedRows: ScanRow[] = [];
 
       for (const left of currentRows) {
         let matched = false;
         for (const right of rightRows) {
-          const ctx = this.buildJoinContext(left.row, right.row, currentSchemas, rightSchema, rightAlias);
-          if (!join.on || evaluate(join.on, ctx)) {
+          const ctx = this.buildJoinContext(left.row, right.row, currentSchemas, rightSchema, rightAlias, outerCtx);
+          if (!join.on || this.evaluateExpression(join.on, ctx)) {
             const merged = this.mergeRows(left, right.row, currentSchemas, rightSchema, rightAlias);
             joinedRows.push({ row: merged, rid: left.rid, sourceTable: left.sourceTable });
             matched = true;
@@ -248,8 +416,15 @@ export class Executor {
     return currentRows;
   }
 
-  private buildJoinContext(leftRow: Row, rightRow: Row, leftSchemas: SchemaAlias[], rightSchema: TableSchema, rightAlias: string): RowContext {
+  private buildJoinContext(leftRow: Row, rightRow: Row, leftSchemas: SchemaAlias[], rightSchema: TableSchema, rightAlias: string, outerCtx?: RowContext): RowContext {
     const ctx: RowContext = new Map();
+    
+    if (outerCtx) {
+      for (const [key, val] of outerCtx) {
+        ctx.set(key, val);
+      }
+    }
+    
     let offset = 0;
     for (const { alias, schema } of leftSchemas) {
       for (let i = 0; i < schema.columns.length; i++) {
@@ -274,14 +449,14 @@ export class Executor {
     return { values: [...left.row.values, ...nulls] };
   }
 
-  private executeAggregate(stmt: SelectStmt, scanRows: ScanRow[], tableSchema: TableSchema, tableAlias: string, scanType: string): QueryResult {
+  private executeAggregate(stmt: SelectStmt, scanRows: ScanRow[], tableSchema: TableSchema, tableAlias: string, scanType: string, outerCtx?: RowContext): QueryResult {
     const groups = new Map<string, Row[]>();
 
     if (stmt.groupBy) {
       for (const { row } of scanRows) {
-        const ctx = this.buildFullContext(stmt, row, tableSchema, tableAlias);
+        const ctx = this.buildFullContext(stmt, row, tableSchema, tableAlias, outerCtx);
         const groupKey = stmt.groupBy.map(expr => {
-          const val = evaluate(expr, ctx);
+          const val = this.evaluateExpression(expr, ctx);
           return val === null ? "NULL" : String(val);
         }).join("|");
         if (!groups.has(groupKey)) groups.set(groupKey, []);
@@ -304,25 +479,25 @@ export class Executor {
           const values = isCountStar
             ? groupRows.map(() => 1)
             : groupRows.map(row => {
-                const ctx = this.buildFullContext(stmt, row, tableSchema, tableAlias);
+                const ctx = this.buildFullContext(stmt, row, tableSchema, tableAlias, outerCtx);
                 if (fn.args.length > 0) {
-                  return evaluate(fn.args[0], ctx);
+                  return this.evaluateExpression(fn.args[0], ctx);
                 }
                 return null;
               });
           resultRow.push(evaluateAggregate(fn.name, isCountStar || fn.args.length === 0 ? groupRows.map(() => 1) : values));
         } else if (stmt.groupBy && stmt.groupBy.some(g => this.exprEquals(g, col.expr))) {
-          const ctx = this.buildFullContext(stmt, groupRows[0], tableSchema, tableAlias);
-          resultRow.push(evaluate(col.expr, ctx));
+          const ctx = this.buildFullContext(stmt, groupRows[0], tableSchema, tableAlias, outerCtx);
+          resultRow.push(this.evaluateExpression(col.expr, ctx));
         } else {
-          const ctx = this.buildFullContext(stmt, groupRows[0], tableSchema, tableAlias);
-          resultRow.push(evaluate(col.expr, ctx));
+          const ctx = this.buildFullContext(stmt, groupRows[0], tableSchema, tableAlias, outerCtx);
+          resultRow.push(this.evaluateExpression(col.expr, ctx));
         }
       }
 
       if (stmt.having) {
-        const havingCtx = this.buildHavingContext(outputColumns, columnNames, resultRow, stmt, groupRows[0], tableSchema, tableAlias);
-        if (!evaluate(stmt.having, havingCtx)) continue;
+        const havingCtx = this.buildHavingContext(outputColumns, columnNames, resultRow, stmt, groupRows[0], tableSchema, tableAlias, outerCtx);
+        if (!this.evaluateExpression(stmt.having, havingCtx)) continue;
       }
 
       resultRows.push(resultRow);
@@ -331,8 +506,21 @@ export class Executor {
     return { columns: columnNames, rows: resultRows, scanType };
   }
 
-  private buildHavingContext(outputColumns: { expr: Expression; alias?: string }[], columnNames: string[], resultRow: any[], stmt: SelectStmt, sampleRow: Row, tableSchema: TableSchema, tableAlias: string): RowContext {
-    const ctx = this.buildFullContext(stmt, sampleRow, tableSchema, tableAlias);
+  executeExplain(stmt: SelectStmt): QueryResult {
+    const { plan, optimizedJoins } = this.optimizer.optimize(stmt);
+    const explainOutput = this.optimizer.formatPlan(plan);
+    
+    return {
+      columns: ["QUERY PLAN"],
+      rows: explainOutput.trim().split("\n").map(line => [line]),
+      scanType: "explain",
+      plan,
+      explainOutput
+    };
+  }
+
+  private buildHavingContext(outputColumns: { expr: Expression; alias?: string }[], columnNames: string[], resultRow: any[], stmt: SelectStmt, sampleRow: Row, tableSchema: TableSchema, tableAlias: string, outerCtx?: RowContext): RowContext {
+    const ctx = this.buildFullContext(stmt, sampleRow, tableSchema, tableAlias, outerCtx);
     for (let i = 0; i < outputColumns.length; i++) {
       ctx.set(columnNames[i], resultRow[i]);
       const col = outputColumns[i];
@@ -373,25 +561,55 @@ export class Executor {
     return result;
   }
 
-  private getReferencedSchemas(stmt: SelectStmt, primarySchema: TableSchema, primaryAlias: string): SchemaAlias[] {
+  private getReferencedSchemas(stmt: SelectStmt, primarySchema: TableSchema, primaryAlias: string, outerCtx?: RowContext): SchemaAlias[] {
     const schemas: SchemaAlias[] = [{ alias: primaryAlias, schema: primarySchema }];
     if (stmt.joins) {
       for (const join of stmt.joins) {
-        const s = this.catalog.getTable(join.table);
-        if (s) schemas.push({ alias: join.alias || join.table, schema: s });
+        if (join.derivedTable && join.alias) {
+          const derivedResult = this.executeSelect(join.derivedTable, outerCtx);
+          const derivedSchema = this.createDerivedSchema(join.alias, derivedResult.columns, derivedResult.rows);
+          schemas.push({ alias: join.alias, schema: derivedSchema });
+        } else if (join.table) {
+          const s = this.catalog.getTable(join.table);
+          if (s) {
+            const alias = join.alias || join.table;
+            schemas.push({ alias, schema: s });
+          }
+        }
       }
     }
     return schemas;
   }
 
-  private buildFullContext(stmt: SelectStmt, row: Row, tableSchema: TableSchema, tableAlias: string): RowContext {
+  private buildFullContext(stmt: SelectStmt, row: Row, tableSchema: TableSchema, tableAlias: string, outerCtx?: RowContext): RowContext {
     const ctx = createRowContext(tableSchema.columns, row.values, tableAlias);
+    
+    if (outerCtx) {
+      for (const [key, val] of outerCtx) {
+        if (!ctx.has(key)) {
+          ctx.set(key, val);
+        }
+      }
+    }
+    
     if (stmt.joins) {
       let offset = tableSchema.columns.length;
       for (const join of stmt.joins) {
-        const joinSchema = this.catalog.getTable(join.table);
+        let joinSchema: TableSchema | undefined;
+        let joinAlias: string;
+        
+        if (join.derivedTable && join.alias) {
+          const derivedResult = this.executeSelect(join.derivedTable, outerCtx);
+          joinSchema = this.createDerivedSchema(join.alias, derivedResult.columns, derivedResult.rows);
+          joinAlias = join.alias;
+        } else if (join.table) {
+          joinSchema = this.catalog.getTable(join.table);
+          joinAlias = join.alias || join.table;
+        } else {
+          continue;
+        }
+        
         if (!joinSchema) continue;
-        const joinAlias = join.alias || join.table;
         for (let i = 0; i < joinSchema.columns.length; i++) {
           const val = offset + i < row.values.length ? row.values[offset + i] : null;
           ctx.set(joinSchema.columns[i].name, val);

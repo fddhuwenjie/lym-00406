@@ -22,6 +22,27 @@ export interface IndexInfo {
     unique: boolean;
     rootPage: number;
 }
+export interface ColumnStats {
+    ndv: number;
+    nullCount: number;
+    minValue?: any;
+    maxValue?: any;
+}
+export interface TableStats {
+    rowCount: number;
+    columnStats: Map<string, ColumnStats>;
+}
+export type PlanNodeType = "seq_scan" | "index_scan" | "nested_loop_join" | "hash_join" | "filter" | "aggregate" | "sort" | "limit" | "derived_table" | "subquery" | "result";
+export interface QueryPlanNode {
+    type: PlanNodeType;
+    tableName?: string;
+    indexName?: string;
+    estimatedRows: number;
+    condition?: string;
+    joinType?: string;
+    joinCondition?: string;
+    children: QueryPlanNode[];
+}
 export interface RID {
     pageId: number;
     slotId: number;

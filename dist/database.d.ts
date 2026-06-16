@@ -10,6 +10,7 @@ export declare class Database {
     constructor(filename: string);
     execute(sql: string): string | QueryResult;
     private executeStatement;
+    private executeExplain;
     private executeCreateTable;
     private executeDropTable;
     private executeCreateIndex;

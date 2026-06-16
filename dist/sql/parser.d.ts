@@ -10,6 +10,7 @@ export declare class Parser {
     private match;
     private peek;
     private parseStatement;
+    private parseExplain;
     private parseCreate;
     private parseCreateTable;
     private parseColumnDefs;

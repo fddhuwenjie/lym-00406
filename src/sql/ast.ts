@@ -58,10 +58,16 @@ export interface BetweenExpr extends Expression {
   not?: boolean;
 }
 
+export interface SubqueryExpr extends Expression {
+  type: "subquery";
+  subquery: SelectStmt;
+}
+
 export interface InExpr extends Expression {
   type: "in";
   expr: Expression;
-  values: Expression[];
+  values?: Expression[];
+  subquery?: SelectStmt;
   not?: boolean;
 }
 
@@ -88,9 +94,17 @@ export interface SelectColumn {
   alias?: string;
 }
 
+export interface DerivedTable {
+  subquery: SelectStmt;
+  alias: string;
+}
+
+export type TableRef = { table: string; alias?: string } | DerivedTable;
+
 export interface JoinClause {
   type: "INNER" | "LEFT" | "RIGHT" | "CROSS";
-  table: string;
+  table?: string;
+  derivedTable?: SelectStmt;
   alias?: string;
   on?: Expression;
 }
@@ -132,7 +146,7 @@ export interface SelectStmt {
   type: "select";
   distinct: boolean;
   columns: SelectColumn[];
-  from?: { table: string; alias?: string };
+  from?: { table: string; alias?: string } | { derivedTable: SelectStmt; alias: string };
   joins?: JoinClause[];
   where?: Expression;
   groupBy?: Expression[];
@@ -140,6 +154,11 @@ export interface SelectStmt {
   orderBy?: OrderByItem[];
   limit?: number;
   offset?: number;
+}
+
+export interface ExplainStmt {
+  type: "explain";
+  statement: SQLStatement;
 }
 
 export interface UpdateStmt {
@@ -177,4 +196,5 @@ export type SQLStatement =
   | DeleteStmt
   | BeginStmt
   | CommitStmt
-  | RollbackStmt;
+  | RollbackStmt
+  | ExplainStmt;

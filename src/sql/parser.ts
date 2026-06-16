@@ -1,7 +1,7 @@
 import { Lexer, TokenType, Token } from "./lexer";
 import {
   SQLStatement, ColumnDef, DataType, Expression, SelectColumn,
-  JoinClause, OrderByItem,
+  JoinClause, OrderByItem, SelectStmt,
 } from "./ast";
 
 export class Parser {
@@ -62,9 +62,16 @@ export class Parser {
         case "BEGIN": this.advance(); return { type: "begin" };
         case "COMMIT": this.advance(); return { type: "commit" };
         case "ROLLBACK": this.advance(); return { type: "rollback" };
+        case "EXPLAIN": return this.parseExplain();
       }
     }
     throw new Error(`Unexpected token '${tok.value}'`);
+  }
+
+  private parseExplain(): SQLStatement {
+    this.expect(TokenType.KEYWORD, "EXPLAIN");
+    const statement = this.parseStatement();
+    return { type: "explain", statement };
   }
 
   private parseCreate(): SQLStatement {
@@ -139,20 +146,30 @@ export class Parser {
       this.advance();
       this.expect(TokenType.KEYWORD, "KEY");
       this.expect(TokenType.LPAREN);
-      const pkCol = this.expect(TokenType.IDENTIFIER).value;
+      const pkCols: string[] = [this.expect(TokenType.IDENTIFIER).value];
+      while (this.match(TokenType.COMMA)) {
+        pkCols.push(this.expect(TokenType.IDENTIFIER).value);
+      }
       this.expect(TokenType.RPAREN);
-      const col = columns.find(c => c.name === pkCol);
-      if (col) {
-        col.primaryKey = true;
-        col.notNull = true;
+      for (const pkCol of pkCols) {
+        const col = columns.find(c => c.name === pkCol);
+        if (col) {
+          col.primaryKey = true;
+          col.notNull = true;
+        }
       }
     } else if (this.peek(TokenType.KEYWORD, "UNIQUE")) {
       this.advance();
       this.expect(TokenType.LPAREN);
-      const uCol = this.expect(TokenType.IDENTIFIER).value;
+      const uCols: string[] = [this.expect(TokenType.IDENTIFIER).value];
+      while (this.match(TokenType.COMMA)) {
+        uCols.push(this.expect(TokenType.IDENTIFIER).value);
+      }
       this.expect(TokenType.RPAREN);
-      const col = columns.find(c => c.name === uCol);
-      if (col) col.unique = true;
+      for (const uCol of uCols) {
+        const col = columns.find(c => c.name === uCol);
+        if (col) col.unique = true;
+      }
     }
   }
 
@@ -279,15 +296,29 @@ export class Parser {
       distinct = true;
     }
     const columns = this.parseSelectColumns();
-    let from: { table: string; alias?: string } | undefined;
+    let from: { table: string; alias?: string } | { derivedTable: SelectStmt; alias: string } | undefined;
     let joins: JoinClause[] | undefined;
     if (this.match(TokenType.KEYWORD, "FROM")) {
-      from = { table: this.expect(TokenType.IDENTIFIER).value };
-      if (this.peek(TokenType.KEYWORD, "AS")) {
+      if (this.peek(TokenType.LPAREN)) {
         this.advance();
-        from.alias = this.expect(TokenType.IDENTIFIER).value;
-      } else if (this.current().type === TokenType.IDENTIFIER) {
-        from.alias = this.advance().value;
+        const subquery = this.parseSelect() as SelectStmt;
+        this.expect(TokenType.RPAREN);
+        let alias: string;
+        if (this.peek(TokenType.KEYWORD, "AS")) {
+          this.advance();
+          alias = this.expect(TokenType.IDENTIFIER).value;
+        } else {
+          alias = this.expect(TokenType.IDENTIFIER).value;
+        }
+        from = { derivedTable: subquery, alias };
+      } else {
+        from = { table: this.expect(TokenType.IDENTIFIER).value };
+        if (this.peek(TokenType.KEYWORD, "AS")) {
+          this.advance();
+          from.alias = this.expect(TokenType.IDENTIFIER).value;
+        } else if (this.current().type === TokenType.IDENTIFIER) {
+          from.alias = this.advance().value;
+        }
       }
       joins = this.parseJoins();
     }
@@ -376,7 +407,15 @@ export class Parser {
       } else {
         break;
       }
-      const table = this.expect(TokenType.IDENTIFIER).value;
+      let table: string | undefined;
+      let derivedTable: SelectStmt | undefined;
+      if (this.peek(TokenType.LPAREN)) {
+        this.advance();
+        derivedTable = this.parseSelect() as SelectStmt;
+        this.expect(TokenType.RPAREN);
+      } else {
+        table = this.expect(TokenType.IDENTIFIER).value;
+      }
       let alias: string | undefined;
       if (this.peek(TokenType.KEYWORD, "AS")) {
         this.advance();
@@ -388,7 +427,7 @@ export class Parser {
       if (this.match(TokenType.KEYWORD, "ON")) {
         on = this.parseExpression();
       }
-      joins.push({ type: joinType, table, alias, on });
+      joins.push({ type: joinType, table, derivedTable, alias, on });
     }
     return joins.length > 0 ? joins : undefined as any;
   }
@@ -492,12 +531,18 @@ export class Parser {
     if (this.peek(TokenType.KEYWORD, "IN")) {
       this.advance();
       this.expect(TokenType.LPAREN);
-      const values: Expression[] = [this.parseExpression()];
-      while (this.match(TokenType.COMMA)) {
-        values.push(this.parseExpression());
+      if (this.peek(TokenType.KEYWORD, "SELECT")) {
+        const subquery = this.parseSelect() as SelectStmt;
+        this.expect(TokenType.RPAREN);
+        return { type: "in", expr: left, subquery, not: notFlag };
+      } else {
+        const values: Expression[] = [this.parseExpression()];
+        while (this.match(TokenType.COMMA)) {
+          values.push(this.parseExpression());
+        }
+        this.expect(TokenType.RPAREN);
+        return { type: "in", expr: left, values, not: notFlag };
       }
-      this.expect(TokenType.RPAREN);
-      return { type: "in", expr: left, values, not: notFlag };
     }
 
     if (this.peek(TokenType.KEYWORD, "LIKE")) {
@@ -587,6 +632,11 @@ export class Parser {
     }
     if (this.current().type === TokenType.LPAREN) {
       this.advance();
+      if (this.peek(TokenType.KEYWORD, "SELECT")) {
+        const subquery = this.parseSelect() as SelectStmt;
+        this.expect(TokenType.RPAREN);
+        return { type: "subquery", subquery };
+      }
       const expr = this.parseExpression();
       this.expect(TokenType.RPAREN);
       return expr;

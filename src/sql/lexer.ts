@@ -28,7 +28,7 @@ const KEYWORDS = new Set([
   "TRANSACTION", "COUNT", "SUM", "AVG", "MIN", "MAX",
   "INT", "INTEGER", "FLOAT", "DOUBLE", "VARCHAR", "TEXT",
   "BOOLEAN", "BOOL", "PRIMARY", "KEY", "UNIQUE", "IF",
-  "EXISTS", "IS", "TRUE", "FALSE", "DISTINCT",
+  "EXISTS", "IS", "TRUE", "FALSE", "DISTINCT", "EXPLAIN",
 ]);
 
 export class Lexer {

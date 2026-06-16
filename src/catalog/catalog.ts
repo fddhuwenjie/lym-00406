@@ -1,12 +1,13 @@
 import { BufferPool } from "../storage/buffer_pool";
 import { Page, PageType, PAGE_SIZE } from "../storage/page";
-import { TableSchema, ColumnDef, IndexInfo, DataType } from "./types";
+import { TableSchema, ColumnDef, IndexInfo, DataType, TableStats, ColumnStats, Row } from "./types";
 import { HeapTable } from "./heap_table";
 
 export class Catalog {
   private tables: Map<string, TableSchema> = new Map();
   private indexes: Map<string, IndexInfo> = new Map();
   private heapTables: Map<string, HeapTable> = new Map();
+  private stats: Map<string, TableStats> = new Map();
   private bufferPool: BufferPool;
   private metaPageId: number = 0;
 
@@ -125,8 +126,70 @@ export class Catalog {
     heap.init();
     this.tables.set(name, schema);
     this.heapTables.set(name, heap);
+    
+    const columnStats = new Map<string, ColumnStats>();
+    for (const col of columns) {
+      columnStats.set(col.name, { ndv: 0, nullCount: 0 });
+    }
+    this.stats.set(name, { rowCount: 0, columnStats });
+    
     this.save();
     return schema;
+  }
+
+  updateStatsOnInsert(tableName: string, row: Row): void {
+    const tableStats = this.stats.get(tableName);
+    if (!tableStats) return;
+    
+    const schema = this.tables.get(tableName);
+    if (!schema) return;
+    
+    tableStats.rowCount++;
+    
+    for (let i = 0; i < schema.columns.length; i++) {
+      const col = schema.columns[i];
+      const colStats = tableStats.columnStats.get(col.name)!;
+      const val = row.values[i];
+      
+      if (val === null || val === undefined) {
+        colStats.nullCount++;
+      } else {
+        if (colStats.minValue === undefined || val < colStats.minValue) {
+          colStats.minValue = val;
+        }
+        if (colStats.maxValue === undefined || val > colStats.maxValue) {
+          colStats.maxValue = val;
+        }
+        const distinctVals = this.getColumnDistinctValues(tableName, col.name);
+        distinctVals.add(val);
+        colStats.ndv = distinctVals.size;
+      }
+    }
+  }
+
+  private columnDistinctValues: Map<string, Map<string, Set<any>>> = new Map();
+
+  private getColumnDistinctValues(tableName: string, columnName: string): Set<any> {
+    let tableMap = this.columnDistinctValues.get(tableName);
+    if (!tableMap) {
+      tableMap = new Map();
+      this.columnDistinctValues.set(tableName, tableMap);
+    }
+    let colSet = tableMap.get(columnName);
+    if (!colSet) {
+      colSet = new Set();
+      tableMap.set(columnName, colSet);
+    }
+    return colSet;
+  }
+
+  getTableStats(tableName: string): TableStats | undefined {
+    return this.stats.get(tableName);
+  }
+
+  getColumnStats(tableName: string, columnName: string): ColumnStats | undefined {
+    const tableStats = this.stats.get(tableName);
+    return tableStats?.columnStats.get(columnName);
   }
 
   dropTable(name: string): boolean {
@@ -140,6 +203,8 @@ export class Catalog {
     }
     this.tables.delete(name);
     this.heapTables.delete(name);
+    this.stats.delete(name);
+    this.columnDistinctValues.delete(name);
     this.save();
     return true;
   }

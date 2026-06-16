@@ -54,8 +54,16 @@ export class Database {
       case "begin": return this.executeBegin();
       case "commit": return this.executeCommit();
       case "rollback": return this.executeRollback();
+      case "explain": return this.executeExplain(stmt);
       default: return "Unknown statement";
     }
+  }
+
+  private executeExplain(stmt: { type: "explain"; statement: SQLStatement }): QueryResult {
+    if (stmt.statement.type !== "select") {
+      throw new Error("EXPLAIN is only supported for SELECT statements");
+    }
+    return this.executor.executeExplain(stmt.statement);
   }
 
   private executeCreateTable(stmt: any): string {
@@ -139,6 +147,8 @@ export class Database {
         const tree = new BPlusTree(index.rootPage, this.bufferPool, index.unique);
         tree.insert(key, rid);
       }
+
+      this.catalog.updateStatsOnInsert(stmt.table, { values });
 
       const txn = this.getCurrentTxn();
       if (txn) {
