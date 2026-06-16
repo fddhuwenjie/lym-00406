@@ -1,0 +1,16 @@
+{
+  "name": "sql-db-engine",
+  "version": "1.0.0",
+  "description": "Interactive SQL Database Engine with B+ Tree Index and Page Storage",
+  "main": "dist/database.js",
+  "scripts": {
+    "build": "tsc",
+    "repl": "ts-node src/repl.ts",
+    "test": "ts-node src/acceptance_test.ts"
+  },
+  "devDependencies": {
+    "typescript": "^5.3.3",
+    "ts-node": "^10.9.2",
+    "@types/node": "^20.11.0"
+  }
+}
